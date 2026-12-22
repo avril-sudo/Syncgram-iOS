@@ -15,68 +15,122 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      - name: Free disk space
+        run: |
+          set -euxo pipefail
+          df -h /
+          # Keep only Xcode 27.1; drop the other preinstalled Xcodes and runtimes
+          for app in /Applications/Xcode_27*.app; do
+            case "$app" in
+              *Xcode_27.1.app) ;;
+              *) sudo rm -rf "$app" || true ;;
+            esac
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Caches/* || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Images/* || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
+          sudo rm -rf /Users/runner/Library/Android || true
+          sudo rm -rf /Users/runner/Library/Developer/Xcode/DerivedData || true
+          sudo rm -rf /Users/runner/Library/Caches/* || true
+          sudo rm -rf /Users/runner/.gradle /Users/runner/.pub-cache /Users/runner/.rustup/toolchains/*/share/doc || true
+          df -h /
+
       - uses: actions/checkout@v4
         with:
           submodules: 'recursive'
-          fetch-depth: '0'
+          fetch-depth: '1'
+          path: 'telegram-ios'
 
       - name: Select Xcode
         run: |
           set -euxo pipefail
           XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
-          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app" ]; then
-            sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          fi
+          echo "versions.json wants Xcode $XCODE_VERSION"
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
           xcodebuild -version
           sw_vers
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Free disk space
+      - name: Create canonical source directory
         run: |
           set -euxo pipefail
-          df -h /
-          sudo rm -rf /Applications/Xcode_16*.app /Applications/Xcode_15*.app /Applications/Xcode_14*.app || true
-          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
-          rm -rf ~/Library/Developer/Xcode/DerivedData || true
+          SOURCE_DIR=/Users/Shared/telegram-ios
+          sudo rm -rf "$SOURCE_DIR"
+          sudo mkdir -p /Users/Shared
+          sudo chown -R "$(whoami)" /Users/Shared
+          # The checkout lives under $GITHUB_WORKSPACE/telegram-ios (path above).
+          sudo mv "$GITHUB_WORKSPACE/telegram-ios" "$SOURCE_DIR"
+          ln -s "$SOURCE_DIR" "$GITHUB_WORKSPACE/telegram-ios"
+          cd "$SOURCE_DIR"
+          git config --global --add safe.directory "$SOURCE_DIR"
+          git rev-parse --short HEAD
+          ls -la | head -n 30
           df -h /
 
-      - name: Prepare build environment
+      - name: Prepare build variables
         run: |
           set -euxo pipefail
-          BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))
+          cd /Users/Shared/telegram-ios
+          BUILD_NUMBER=$(( 3731 + 2000 + GITHUB_RUN_NUMBER ))
           APP_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["app"])')
           echo "BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
           echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
-          python3 -c 'import json;c=json.load(open("build-system/syncgram-configuration.json"));print(c["bundle_id"], c["app_specific_url_scheme"], c["api_id"])'
+          echo "BAZEL_USER_ROOT=/private/var/tmp/_bazel_syncgram" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD_NUMBER APP_VERSION=$APP_VERSION"
+          python3 -c 'import json;c=json.load(open("build-system/syncgram-configuration.json"));print({k:c[k] for k in ("bundle_id","app_specific_url_scheme","api_id","team_id","is_appstore_build")})'
           python3 build-system/Make/ImportCertificates.py --path build-system/syncgram-fake-codesigning/certs
+          security find-identity -v -p codesigning | head -n 5
 
-      - name: Build Syncgram (release_arm64, unsigned)
+      - name: Build Syncgram (release_arm64, fake-signed)
         run: |
           set -euxo pipefail
+          cd /Users/Shared/telegram-ios
+          mkdir -p build/artifacts
+          set -o pipefail
           python3 -u build-system/Make/Make.py \
             --verbose \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
             build \
             --configurationPath="build-system/syncgram-configuration.json" \
             --codesigningInformationPath=build-system/syncgram-fake-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER"
+            --buildNumber="$BUILD_NUMBER" 2>&1 | tee build/build.log
+          df -h /
 
-      - name: Collect Syncgram.ipa
+      - name: Collect Syncgram IPA
+        if: always()
         run: |
           set -euxo pipefail
+          cd /Users/Shared/telegram-ios
           mkdir -p build/artifacts
-          find bazel-out -type f -path '*/bin/Telegram/Telegram.ipa' -print
-          IPA=$(find bazel-out -type f -path '*/bin/Telegram/Telegram.ipa' | head -n 1)
+          ls -la build/artifacts || true
+          # bazel-out is a symlink into the bazel user root; follow it.
+          find -L bazel-out -maxdepth 8 -type f -name '*.ipa' -print 2>/dev/null || true
+          IPA=$(find -L bazel-out -maxdepth 8 -type f -name 'Telegram.ipa' 2>/dev/null | head -n 1 || true)
           if [ -z "$IPA" ]; then
-            echo "Telegram.ipa not found"
-            exit 1
+            IPA=$(find -L bazel-out -maxdepth 8 -type f -name 'Syncgram.ipa' 2>/dev/null | head -n 1 || true)
           fi
-          cp "$IPA" build/artifacts/Syncgram.ipa
-          ls -lh build/artifacts/Syncgram.ipa
-          shasum -a 256 build/artifacts/Syncgram.ipa
+          if [ -n "$IPA" ]; then
+            cp "$IPA" build/artifacts/Syncgram.ipa
+            ls -lh build/artifacts/Syncgram.ipa
+            shasum -a 256 build/artifacts/Syncgram.ipa
+            unzip -l build/artifacts/Syncgram.ipa | head -n 40 || true
+          else
+            echo "No IPA produced"
+          fi
+          # dSYMs if any
+          mkdir -p build/artifacts/DSYMs
+          find -L bazel-out -maxdepth 8 -type d -name '*.dSYM' -exec cp -R {} build/artifacts/DSYMs/ \; 2>/dev/null || true
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: Syncgram-full-unsigned-ipa
-          path: build/artifacts/Syncgram.ipa
-          if-no-files-found: error
-          retention-days: 30
+          name: Syncgram-fork-build-${{ github.run_number }}
+          path: |
+            /Users/Shared/telegram-ios/build/artifacts
+            /Users/Shared/telegram-ios/build/build.log
+          if-no-files-found: warn
+          retention-days: 14
