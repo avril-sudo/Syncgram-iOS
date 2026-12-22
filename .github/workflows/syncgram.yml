@@ -1,0 +1,82 @@
+name: Syncgram full fork build
+
+on:
+  push:
+    branches: [ syncgram-ci ]
+  workflow_dispatch:
+
+concurrency:
+  group: syncgram-full-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 350
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: '0'
+
+      - name: Select Xcode
+        run: |
+          set -euxo pipefail
+          XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          fi
+          xcodebuild -version
+          sw_vers
+
+      - name: Free disk space
+        run: |
+          set -euxo pipefail
+          df -h /
+          sudo rm -rf /Applications/Xcode_16*.app /Applications/Xcode_15*.app /Applications/Xcode_14*.app || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
+          rm -rf ~/Library/Developer/Xcode/DerivedData || true
+          df -h /
+
+      - name: Prepare build environment
+        run: |
+          set -euxo pipefail
+          BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))
+          APP_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["app"])')
+          echo "BUILD_NUMBER=${BUILD_NUMBER}" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          python3 -c 'import json;c=json.load(open("build-system/syncgram-configuration.json"));print(c["bundle_id"], c["app_specific_url_scheme"], c["api_id"])'
+          python3 build-system/Make/ImportCertificates.py --path build-system/syncgram-fake-codesigning/certs
+
+      - name: Build Syncgram (release_arm64, unsigned)
+        run: |
+          set -euxo pipefail
+          python3 -u build-system/Make/Make.py \
+            --verbose \
+            build \
+            --configurationPath="build-system/syncgram-configuration.json" \
+            --codesigningInformationPath=build-system/syncgram-fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER"
+
+      - name: Collect Syncgram.ipa
+        run: |
+          set -euxo pipefail
+          mkdir -p build/artifacts
+          find bazel-out -type f -path '*/bin/Telegram/Telegram.ipa' -print
+          IPA=$(find bazel-out -type f -path '*/bin/Telegram/Telegram.ipa' | head -n 1)
+          if [ -z "$IPA" ]; then
+            echo "Telegram.ipa not found"
+            exit 1
+          fi
+          cp "$IPA" build/artifacts/Syncgram.ipa
+          ls -lh build/artifacts/Syncgram.ipa
+          shasum -a 256 build/artifacts/Syncgram.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Syncgram-full-unsigned-ipa
+          path: build/artifacts/Syncgram.ipa
+          if-no-files-found: error
+          retention-days: 30
