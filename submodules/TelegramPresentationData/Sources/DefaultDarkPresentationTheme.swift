@@ -794,7 +794,7 @@ public func makeDefaultDarkPresentationTheme(extendingThemeReference: Presentati
                 backgroundColor: UIColor(rgb: 0x12151c),
                 primaryTextColor: UIColor(rgb: 0xf2f4f8),
                 controlColor: UIColor(rgb: 0x878f9e),
-                separatorColor: UIColor(rgb: 0x1f252f),
+                separatorColor: UIColor(rgb: 0x1f252f)
             )
         )
     )
